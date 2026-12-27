@@ -93,6 +93,10 @@ def generate(tree, host, port, ddns, stun_port):
     sandbox_guard = 'if (op == "sandbox-status" || op == "sandbox-lifetime-checkout") && (g.sandboxBiz == nil || g.sandboxBiz == g.biz) {'
     change("Cloud/commerce.go", sandbox_guard, sandbox_guard +
            '\n\t\tserviceEvent(logError, "沙盒账本未初始化，请检查 SHARKODE_SANDBOX_BILLING", "op", op)')
+    change("Cloud/speech_live.go", 'if key == "" || !strings.HasPrefix(ws, "ws-") || strings.Trim(ws, "abcdefghijklmnopqrstuvwxyz0123456789-") != "" {',
+           'if key == "" || !validWorkspaceID(ws) {')
+    change("Cloud/speech.go", 'if !strings.HasPrefix(workspace, "ws-") || strings.Trim(workspace, "abcdefghijklmnopqrstuvwxyz0123456789-") != "" {',
+           'if !validWorkspaceID(workspace) {')
     change("Cloud/speech_live.go", 'w.WriteHeader(503)',
            'serviceEvent(logError, "实时语音配置缺失或无效，请检查百炼密钥与业务空间 ID")\n\t\tw.WriteHeader(503)')
     stun = "Peer/cmd/stun/main.go"
