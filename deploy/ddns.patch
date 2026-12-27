@@ -1,0 +1,183 @@
+diff --git a/Cloud/private_relay.go b/Cloud/private_relay.go
+index 21988ec..51c1248 100644
+--- a/Cloud/private_relay.go
++++ b/Cloud/private_relay.go
+@@ -11,6 +11,7 @@ import (
+ 	bolt "go.etcd.io/bbolt"
+ 	"net/http"
+ 	"net/netip"
++	"os"
+ 	"strings"
+ 	"sync"
+ 	"time"
+@@ -115,8 +116,30 @@ func (g *gateway) enrollRelay(w http.ResponseWriter, r *http.Request) {
+ 	}
+ 	reg.codes[code] = privateEnrollment{node, time.Now().Add(5 * time.Minute)}
+ 	reg.Unlock()
+-	respond(w, map[string]any{"code": code, "address": ip, "secret": g.nodeSecret(node.ID)})
++	respond(w, map[string]any{"id": node.ID, "code": code, "address": ip, "secret": g.nodeSecret(node.ID)})
+ }
++
++// Only the locally enrolled node follows the TURN server's current NAT address.
++func refreshNodeAddress(nodes []privateNode) {
++	path := os.Getenv("SHARKODE_NODE_FILE")
++	if path == "" {
++		return
++	}
++	raw, err := os.ReadFile(path)
++	if err != nil {
++		return
++	}
++	fields := strings.Fields(string(raw))
++	if len(fields) != 2 || !publicRelayIP(fields[1]) {
++		return
++	}
++	for i := range nodes {
++		if nodes[i].ID == fields[0] {
++			nodes[i].Address = fields[1]
++		}
++	}
++}
++
+ func (g *gateway) privateRelay(w http.ResponseWriter, r *http.Request) {
+ 	w.Header().Set("Cache-Control", "no-store")
+ 	op := r.PathValue("op")
+@@ -213,6 +236,7 @@ func (g *gateway) privateRelay(w http.ResponseWriter, r *http.Request) {
+ 			}
+ 			return -1
+ 		}
++		refreshNodeAddress(s.Nodes)
+ 		switch op {
+ 		case "claim":
+ 			if len(s.Nodes) >= limit {
+diff --git a/Relay/Dockerfile b/Relay/Dockerfile
+index 35fabd4..9d7c41c 100644
+--- a/Relay/Dockerfile
++++ b/Relay/Dockerfile
+@@ -1,6 +1,7 @@
+ FROM debian:bookworm-slim
+ RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends coturn python3 ca-certificates qrencode \
+     && rm -rf /var/lib/apt/lists/* && install -d -o 10001 -g 10001 -m 0700 /relay
++RUN install -d -o 10001 -g 10001 -m 0755 /node-address
+ COPY node.py /node.py
+ USER 10001:10001
+ ENTRYPOINT ["python3","-B","/node.py"]
+diff --git a/Relay/node.py b/Relay/node.py
+index 06b8c04..7d2fb18 100644
+--- a/Relay/node.py
++++ b/Relay/node.py
+@@ -60,19 +60,88 @@ class EnrollmentConnection(http.client.HTTPSConnection):
+         return socket.create_connection((socket.gethostbyname(host), port), timeout, source_address)
+ 
+ 
++def resolve_public():
++    address = ipaddress.IPv4Address(socket.gethostbyname(os.environ["SHARKODE_RELAY_DDNS"]))
++    if not address.is_global or address.is_multicast:
++        raise ValueError("DDNS must resolve to a public IPv4")
++    return str(address)
++
++
++def sync_address():
++    public = resolve_public()
++    local = str(ipaddress.IPv4Address(os.environ["SHARKODE_RELAY_BIND_IPV4"]))
++    lines = STATE.read_text().splitlines()
++    if "listening-ip=" + local not in lines:
++        raise SystemExit("内网地址变化，请检查 RELAY_BIND_IPV4 和节点配置。")
++    mapping = f"external-ip={public}/{local}"
++    changed = mapping not in lines
++    if changed:
++        lines = [mapping if line.startswith("external-ip=") else line for line in lines]
++        if mapping not in lines:
++            lines.append(mapping)
++        temp = STATE.with_suffix(".tmp")
++        temp.write_text("\n".join(lines) + "\n")
++        temp.replace(STATE)
++    target = Path(os.environ["SHARKODE_NODE_FILE"])
++    current = STATE.with_suffix(".id").read_text().strip() + " " + public
++    if not target.exists() or target.read_text() != current:
++        temp = target.with_suffix(".tmp")
++        temp.write_text(current)
++        temp.chmod(0o644)
++        temp.replace(target)
++    return changed
++
++
++def serve_dynamic():
++    sync_address()
++    child = subprocess.Popen(["turnserver", "-c", str(STATE)])
++    while True:
++        try:
++            raise SystemExit(child.wait(timeout=60))
++        except subprocess.TimeoutExpired:
++            pass
++        try:
++            changed = sync_address()
++        except (socket.gaierror, ValueError):
++            print("DDNS 解析失败，暂时保留当前地址。", flush=True)
++            continue
++        if changed:
++            print("公网地址已变更，重新启动 TURN。", flush=True)
++            child.terminate()
++            child.wait(timeout=10)
++            return
++
++
+ def enroll(replace):
+     if STATE.exists() and not replace:
+         raise SystemExit("节点已注册，无需重复绑定。")
+     tls = Path("/tls/fullchain.pem").exists() or Path("/tls/key.pem").exists()
+     if tls:
+         ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER).load_cert_chain("/tls/fullchain.pem", "/tls/key.pem")
+-    # Keep SNI and certificate checks on the official hostname even for IPv4-only enrollment.
+-    with closing(EnrollmentConnection(GATEWAY, timeout=12)) as conn:
++    # Single-host Compose uses the loopback-only Cloud listener. The public
++    # proxy overwrites X-Real-IP and cannot set this deployment option.
++    dynamic = bool(os.environ.get("SHARKODE_RELAY_DDNS"))
++    public = resolve_public() if dynamic else None
++    if dynamic and not os.environ.get("SHARKODE_RELAY_BIND_IPV4"):
++        raise SystemExit("请先在 .env 填写 RELAY_BIND_IPV4 内网地址。")
++    headers = {"Content-Type": "application/json"}
++    if public:
++        public = ipaddress.IPv4Address(public)
++        if not public.is_global or public.is_multicast:
++            raise ValueError("Expected public IPv4")
++        local = str(ipaddress.IPv4Address(os.environ.get("SHARKODE_RELAY_BIND_IPV4") or str(public)))
++        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as check:
++            check.bind((local, 0))
++        headers["X-Real-IP"] = str(public)
++        connection = http.client.HTTPConnection("127.0.0.1", 48700, timeout=12)
++    else:
++        connection = EnrollmentConnection(GATEWAY, timeout=12)
++    with closing(connection) as conn:
+         conn.connect()
+-        local = conn.sock.getsockname()[0]
+-        ipaddress.IPv4Address(local)
++        if not public:
++            local = str(ipaddress.IPv4Address(conn.sock.getsockname()[0]))
+         conn.request("POST", "/v1/private-relay/enroll", json.dumps({"port":3478, "tls":5349 if tls else 0}),
+-                     {"Content-Type":"application/json"})
++                     headers)
+         r = conn.getresponse()
+         if r.status != 200:
+             raise SystemExit({400:"无法获取公网 IPv4，请确认服务器有独立公网 IPv4。",
+@@ -84,6 +153,10 @@ def enroll(replace):
+         raise ValueError("Invalid pairing code")
+     temp = STATE.with_suffix(".tmp")
+     temp.write_text(config(data, local, tls))
++    if dynamic:
++        if not re.fullmatch("[a-zA-Z0-9_-]{22}", data["id"]):
++            raise ValueError("Invalid node ID")
++        STATE.with_suffix(".id").write_text(data["id"])
+     temp.replace(STATE)
+     print("请在手机打开 Sharkode → 设置 → 连接与画质 → 私有中转 → 扫描节点二维码，确认绑定。", flush=True)
+     print("服务器", data["address"], "· 5 分钟有效，请勿分享或截图", flush=True)
+@@ -136,6 +209,9 @@ if __name__ == "__main__":
+         elif op == "probe":
+             probe()
+         elif op == "serve" and STATE.is_file():
++            if os.environ.get("SHARKODE_RELAY_DDNS"):
++                serve_dynamic()
++                sys.exit(0)
+             os.execlp("turnserver", "turnserver", "-c", str(STATE))
+         else:
+             raise SystemExit("请先运行 Sharkode 节点安装命令。")

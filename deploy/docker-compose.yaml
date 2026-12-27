@@ -1,0 +1,85 @@
+name: sharkode
+
+x-core: &core
+  image: docker.geekz.cn:81/sharkode-core:${IMAGE_TAG:?Set IMAGE_TAG in .env}
+  network_mode: host
+  restart: unless-stopped
+  read_only: true
+  security_opt: [no-new-privileges:true]
+
+services:
+  cloud:
+    <<: *core
+    cap_drop: [ALL]
+    environment:
+      LOG_FORMAT: ${LOG_FORMAT:-pretty}
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+      PULSE_STATE: /state
+      DASHSCOPE_API_KEY: "${DASHSCOPE_API_KEY:-}"
+      PULSE_DASHSCOPE_WORKSPACE: "${PULSE_DASHSCOPE_WORKSPACE:-}"
+      PULSE_SPEECH_MONTHLY_LIMIT: "${PULSE_SPEECH_MONTHLY_LIMIT:-1000}"
+      SHARKODE_SANDBOX_BILLING: "${SHARKODE_SANDBOX_BILLING:-0}"
+      SMTP_HOST: ${SMTP_HOST:-}
+      SMTP_PORT: ${SMTP_PORT:-465}
+      SMTP_USER: ${SMTP_USER:-}
+      SMTP_FROM: ${SMTP_FROM:-}
+      SMTP_PASSWORD: ${SMTP_PASSWORD:-}
+      SLB_SOURCE: ${SLB_SOURCE:-}
+      SHARKODE_NODE_FILE: /node-address/current
+      SHARKODE_RELAY_KBPS: ${SHARKODE_RELAY_KBPS:-0}
+      SHARKODE_APPLE_AUDIENCE: ${SHARKODE_APPLE_AUDIENCE:-}
+      SHARKODE_SIWA_TEAM: ${SHARKODE_SIWA_TEAM:-}
+      SHARKODE_SIWA_KID: ${SHARKODE_SIWA_KID:-}
+      SHARKODE_SIWA_KEY: ${SHARKODE_SIWA_KEY:-}
+      SHARKODE_APNS_TEAM: ${SHARKODE_APNS_TEAM:-}
+      SHARKODE_APNS_KID: ${SHARKODE_APNS_KID:-}
+      SHARKODE_APNS_KEY: ${SHARKODE_APNS_KEY:-}
+    volumes:
+      - cloud-data:/state
+      - node-address:/node-address:ro
+      # Apple 登录或推送需要私钥时取消下一行注释
+      # - ./keys:/run/keys:ro
+    tmpfs: ["/tmp:mode=1777,size=32m"]
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request as u; u.urlopen('http://127.0.0.1:48700/health', timeout=3)"]
+      interval: 15s
+      timeout: 5s
+      retries: 4
+
+  stun:
+    <<: *core
+    command: ["stun"]
+    environment:
+      LOG_FORMAT: ${LOG_FORMAT:-pretty}
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+    cap_drop: [ALL]
+
+  relay:
+    image: docker.geekz.cn:81/sharkode-relay:${IMAGE_TAG:?Set IMAGE_TAG in .env}
+    network_mode: host
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    tmpfs: ["/tmp:mode=1777,size=16m"]
+    volumes:
+      - relay-data:/relay
+      - node-address:/node-address
+    environment:
+      LOG_FORMAT: ${LOG_FORMAT:-pretty}
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+      SHARKODE_NODE_FILE: /node-address/current
+      SHARKODE_RELAY_BIND_IPV4: ${RELAY_BIND_IPV4:-}
+    depends_on:
+      cloud:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python3", "-B", "/node.py", "probe"]
+      interval: 30s
+      timeout: 15s
+      retries: 3
+
+volumes:
+  cloud-data:
+  relay-data:
+  node-address:
